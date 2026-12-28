@@ -22,16 +22,27 @@ on:
           - "15:00"
         default: ""
       force_day_index:
-        description: "Тест: примусово індекс дня циклу 0-29"
+        description: "Тест: примусово індекс дня циклу (з 0)"
         required: false
         type: string
         default: ""
+
+permissions:
+  contents: write
+
+# Запуски йдуть по одному, щоб не опублікувати той самий пост двічі.
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Найсвіжіший state.json, а не той, що був на момент тригера.
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -41,5 +52,17 @@ jobs:
           CHANNEL_USERNAME: ${{ secrets.CHANNEL_USERNAME }}
           FORCE_SLOT: ${{ github.event.inputs.force_slot }}
           FORCE_DAY_INDEX: ${{ github.event.inputs.force_day_index }}
-          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: python publish.py
+      - name: Save publication state
+        run: |
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Record published slot"
+          for i in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+            sleep 5
+          done
+          exit 1

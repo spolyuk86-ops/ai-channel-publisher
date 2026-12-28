@@ -7,21 +7,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
 
-# GitHub event.schedule tells us which cron entry triggered the run.
-# The schedule is deliberately defined in UTC to represent Kyiv local time:
-# winter: 08:00/11:00/15:00 = 06:00/09:00/13:00 UTC.
-CRON_TO_SLOT_INDEX = {
-    "0 6 * * *": 0,
-    "0 9 * * *": 1,
-    "0 13 * * *": 2,
-    # Keep compatibility with an old queued run created by the previous workflow.
-    "0 5 * * *": 0,
-    "0 8 * * *": 1,
-    "0 12 * * *": 2,
-}
+# Слоти за київським часом. Який пост публікувати, визначає state.json, а не
+# cron: будь-який запуск (schedule, external-trigger, ручний) бере найстаріший
+# слот, що вже настав і ще не був опублікований.
+KYIV = ZoneInfo("Europe/Kyiv")
 SLOT_LABELS = ["08:00", "11:00", "15:00"]
+# Якщо запуск спізнився більше ніж на стільки годин, слот пропускаємо.
+MAX_DELAY = timedelta(hours=14)
+STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 MAX_RETRIES = 3
 RETRY_DELAY_SEC = 5
 
@@ -32,17 +28,29 @@ def load_schedule():
         return json.load(f)
 
 
-def get_day_index(schedule: dict) -> int:
+def get_day_index(schedule: dict, day: date) -> int:
     start = date.fromisoformat(schedule["start_date"])
-    today = datetime.now(timezone.utc).date()
-    return (today - start).days % len(schedule["days"])
+    return (day - start).days % len(schedule["days"])
 
 
-def get_slot_index():
-    cron_expr = os.environ.get("GITHUB_EVENT_SCHEDULE", "").strip()
-    if cron_expr in CRON_TO_SLOT_INDEX:
-        return CRON_TO_SLOT_INDEX[cron_expr]
-    print(f"Попередження: невідомий cron {cron_expr!r}; запуск без публікації.")
+def load_last_slot() -> datetime:
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        return datetime.fromisoformat(json.load(f)["last_slot"])
+
+
+def save_last_slot(slot: datetime):
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"last_slot": slot.isoformat()}, f)
+        f.write("\n")
+
+
+def find_due_slot(now: datetime, last_slot: datetime):
+    """Найстаріший неопублікований слот, що вже настав: (час, індекс) або None."""
+    for day in (now.date() - timedelta(days=1), now.date()):
+        for index, label in enumerate(SLOT_LABELS):
+            slot = datetime.combine(day, dtime.fromisoformat(label), KYIV)
+            if slot > last_slot and slot <= now and now - slot <= MAX_DELAY:
+                return slot, index
     return None
 
 
@@ -94,18 +102,23 @@ def main():
     force_slot = os.environ.get("FORCE_SLOT", "").strip()
     force_day = os.environ.get("FORCE_DAY_INDEX", "").strip()
 
-    day_index = int(force_day) % len(schedule["days"]) if force_day else get_day_index(schedule)
+    now = datetime.now(KYIV)
+    slot_time = None
 
     if force_slot:
         if force_slot not in SLOT_LABELS:
             print(f"Помилка: FORCE_SLOT має бути одним з {SLOT_LABELS}")
             sys.exit(1)
         slot_index = SLOT_LABELS.index(force_slot)
+        day_index = int(force_day) % len(schedule["days"]) if force_day else get_day_index(schedule, now.date())
         print(f"Тестовий режим: день {day_index}, слот {force_slot}")
     else:
-        slot_index = get_slot_index()
-        if slot_index is None:
+        due = find_due_slot(now, load_last_slot())
+        if due is None:
+            print("Немає неопублікованих постів на цей час.")
             return
+        slot_time, slot_index = due
+        day_index = get_day_index(schedule, slot_time.date())
 
     try:
         post = schedule["days"][day_index][slot_index]
@@ -113,6 +126,8 @@ def main():
         raise SystemExit(f"Немає поста для day_index={day_index}, slot_index={slot_index}")
 
     send_message(token, build_payload(channel, post))
+    if slot_time is not None:
+        save_last_slot(slot_time)
     print(f"Опубліковано: день {day_index + 1}/{len(schedule['days'])}, слот {SLOT_LABELS[slot_index]}")
 
 
