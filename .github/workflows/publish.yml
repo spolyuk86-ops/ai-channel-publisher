@@ -2,9 +2,9 @@ name: Publish scheduled post
 
 on:
   schedule:
-    - cron: "0 6 * * *"
-    - cron: "0 9 * * *"
-    - cron: "0 13 * * *"
+    # Кожні 30 хвилин, 7:03-22:33 за Києвом узимку (8:03-23:33 улітку).
+    # publish.py публікує лише те, що вже настав час публікувати.
+    - cron: "3,33 5-20 * * *"
   # Запасний запуск через repository_dispatch.
   # Це корисно, якщо GitHub тимчасово затримує або вимикає schedule.
   repository_dispatch:
